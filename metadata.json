@@ -1,0 +1,6 @@
+{
+  "name": "Gestor de archivos +",
+  "description": "Gestor de archivos con vista dual multiventana y arrastrar y soltar entre paneles",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
