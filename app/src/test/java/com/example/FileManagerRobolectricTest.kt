@@ -9,6 +9,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.ConflictStrategy
@@ -386,6 +387,195 @@ class FileManagerRobolectricTest {
 
     coverBmp.recycle()
     albumDir.deleteRecursively()
+  }
+
+  @Test
+  fun `lrc parser manual sync energy auto sync and file persistence work`() = runTest {
+    assertEquals(com.example.data.FileType.DOCUMENT, com.example.data.FileFormatters.detectFileType("cancion.lrc", false))
+    assertTrue(com.example.data.FileFormatters.isTextReadableExtension("lrc"))
+
+    val rawLrc = """
+      [ti:Luz de Luna]
+      [ar:Banda Prueba]
+      [offset:200]
+      [00:10.00][00:45.50]Coro repetido <00:10.50>hoy
+      [00:20.25]Verso medio
+    """.trimIndent()
+
+    val parsed = com.example.data.LrcParser.parse(rawLrc)
+    assertEquals("Luz de Luna", parsed.title)
+    assertEquals("Banda Prueba", parsed.artist)
+    assertEquals(200, parsed.offsetMs)
+    assertEquals(3, parsed.lines.size)
+    assertEquals(10_000L, parsed.lines[0].timestampMs)
+    assertEquals("Coro repetido hoy", parsed.lines[0].text)
+    assertEquals(20_250L, parsed.lines[1].timestampMs)
+    assertEquals(45_500L, parsed.lines[2].timestampMs)
+
+    // Lookup with offset (+200ms) -> at 19_900ms effective time is 20_100ms (< 20_250ms) => index 0
+    assertEquals(0, com.example.data.LrcParser.findActiveLineIndex(parsed.lines, 19_900L, parsed.offsetMs))
+    // At 20_100ms + 200ms = 20_300ms => index 1
+    assertEquals(1, com.example.data.LrcParser.findActiveLineIndex(parsed.lines, 20_100L, parsed.offsetMs))
+
+    // Manual stamping & offset baking
+    val plain = com.example.data.LrcSyncEngine.createFromInputText(
+      "Primera línea\nSegunda línea\n\nTercera línea del coro",
+      null,
+      "Tema",
+    )
+    val stamped = com.example.data.LrcSyncEngine.stampLine(plain, 0, 5_120L)
+    assertEquals(5_120L, stamped.lines[0].timestampMs)
+
+    // Proportional & energy-guided auto-sync
+    val frames = FloatArray(100) { idx -> if (idx < 10) 0.002f else if (idx == 15 || idx == 40 || idx == 70) 0.9f else 0.25f }
+    val (introMs, outroMs) = com.example.data.AudioEnergyAnalyzer.detectIntroAndOutro(frames, 100, 10_000L)
+    assertTrue(introMs >= 800L)
+    assertTrue(outroMs > introMs)
+
+    val profile = com.example.data.AudioEnergyProfile(10_000L, 100, frames, introMs, outroMs)
+    val autoSynced = com.example.data.LrcSyncEngine.autoSyncWithEnergyProfile(plain, profile)
+    assertTrue(autoSynced.hasSyncedLines)
+    val ts0 = autoSynced.lines[0].timestampMs!!
+    val ts1 = autoSynced.lines[1].timestampMs!!
+    val ts3 = autoSynced.lines[3].timestampMs!!
+    assertTrue(ts0 < ts1 && ts1 < ts3)
+
+    val serialized = com.example.data.LrcParser.serialize(autoSynced)
+    assertTrue(serialized.contains("[ti:Tema]"))
+    assertTrue(serialized.contains("[00:"))
+
+    // FileRepository save & load sidecar .lrc
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val prefs = PreferencesRepository(context)
+    val repo = FileRepository(context, prefs)
+    repo.ensureInitialized()
+
+    val songFile = File(repo.musicDir, "MiCancion.mp3").apply {
+      parentFile?.mkdirs()
+      writeBytes(byteArrayOf(1, 2, 3))
+    }
+    val songItem = repo.listDirectory(repo.musicDir.absolutePath, emptySet(), false)
+      .first { it.name == "MiCancion.mp3" }
+
+    val savedName = repo.saveLyricsForAudio(songItem, serialized).getOrThrow()
+    assertEquals("MiCancion.lrc", savedName)
+
+    val loaded = repo.loadLyricsForAudio(songItem)
+    assertNotNull(loaded.rawText)
+    assertEquals("MiCancion.lrc", loaded.sourceLabel)
+    assertTrue(loaded.rawText!!.contains("Primera línea"))
+
+    File(repo.musicDir, "MiCancion.lrc").delete()
+    songFile.delete()
+  }
+
+  @Test
+  fun `online lookup parser room playlists history cache and cover saving work`() = runTest {
+    val parsed = com.example.data.OnlineMediaLookupRepository.parseTrackQuery(
+      "03 - Daft Punk - Instant Crush (Official Video) [HD].mp3",
+      null,
+    )
+    assertEquals("Daft Punk", parsed.artist)
+    assertEquals("Instant Crush", parsed.title)
+    assertEquals(
+      "https://is1-ssl.mzstatic.com/image/thumb/Music/600x600bb.jpg",
+      com.example.data.OnlineMediaLookupRepository.upgradeItunesArtworkUrl(
+        "http://is1-ssl.mzstatic.com/image/thumb/Music/100x100bb.jpg",
+        600,
+      ),
+    )
+
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val db = androidx.room.Room.inMemoryDatabaseBuilder(
+      context,
+      com.example.data.AudioLibraryDatabase::class.java,
+    ).allowMainThreadQueries().build()
+
+    val repoLib = com.example.data.AudioLibraryRepository(context, db)
+    val trackItem = com.example.data.FileItem(
+      id = "/tmp/music/crush.mp3",
+      name = "crush.mp3",
+      path = "/tmp/music/crush.mp3",
+      parentPath = "/tmp/music",
+      isDirectory = false,
+      sizeBytes = 4096L,
+      lastModified = 1000L,
+      fileType = com.example.data.FileType.AUDIO,
+    )
+
+    val playlistId = repoLib.createPlaylist("Favoritas Electrónica", listOf(trackItem)).getOrThrow()
+    val savedTracks = repoLib.getPlaylistTracksOnce(playlistId)
+    assertEquals(1, savedTracks.size)
+    assertEquals("crush.mp3", savedTracks.first().name)
+
+    val meta = com.example.data.AudioTrackMetadata(
+      title = "Instant Crush",
+      artist = "Daft Punk",
+      album = "RAM",
+      durationMs = 337_000L,
+      bitrateKbps = 320,
+      year = "2013",
+      genre = "Electronic",
+      coverArt = null,
+    )
+    repoLib.recordTrackStarted(trackItem, meta, 337_000L)
+    repoLib.updateHistoryPosition(trackItem, 125_000L, 337_000L)
+    val historyEntry = db.playbackHistoryDao().getByPath(trackItem.path)
+    assertNotNull(historyEntry)
+    assertEquals(125_000L, historyEntry!!.lastPositionMs)
+    assertEquals("Instant Crush", historyEntry.title)
+
+    repoLib.saveCachedLyrics(trackItem, "[00:10.00]Lyrics line", true, "LRCLIB")
+    val cached = repoLib.getCachedEntry(trackItem)
+    assertNotNull(cached)
+    assertTrue(cached!!.lyricsSynced)
+    assertEquals("LRCLIB", cached.lyricsSource)
+
+    repoLib.deletePlaylist(playlistId)
+    assertTrue(repoLib.getPlaylistTracksOnce(playlistId).isEmpty())
+    db.close()
+
+    // Verify Media3 AudioPlaybackService and WAKE_LOCK permission are declared in manifest
+    val serviceInfo = context.packageManager.getServiceInfo(
+      android.content.ComponentName(context, com.example.media.AudioPlaybackService::class.java),
+      0,
+    )
+    assertNotNull(serviceInfo)
+    val pkgInfo = context.packageManager.getPackageInfo(
+      context.packageName,
+      android.content.pm.PackageManager.GET_PERMISSIONS,
+    )
+    assertTrue(pkgInfo.requestedPermissions?.contains(android.Manifest.permission.WAKE_LOCK) == true)
+
+    // Verify saveCoverArtForAudio writes cover.jpg and updates thumbnail cache
+    val prefs = PreferencesRepository(context)
+    val fileRepo = FileRepository(context, prefs)
+    fileRepo.ensureInitialized()
+    val testFolder = File(fileRepo.musicDir, "OnlineCoverTest_${System.currentTimeMillis()}").apply { mkdirs() }
+    val audioFile = File(testFolder, "tema.mp3").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+    val localTrack = fileRepo.listDirectory(testFolder.absolutePath, emptySet(), false).first { it.name == "tema.mp3" }
+
+    val bmp = android.graphics.Bitmap.createBitmap(32, 32, android.graphics.Bitmap.Config.ARGB_8888).apply {
+      eraseColor(android.graphics.Color.BLUE)
+    }
+    val imgBytes = java.io.ByteArrayOutputStream().use { baos ->
+      bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, baos)
+      baos.toByteArray()
+    }
+    bmp.recycle()
+    val savedLabel = fileRepo.saveCoverArtForAudio(localTrack, imgBytes).getOrThrow()
+    assertEquals("cover.jpg", savedLabel)
+    assertTrue(File(testFolder, "cover.jpg").exists())
+    assertNotNull(com.example.data.AudioMetadataHelper.getCachedThumbnail(localTrack))
+    testFolder.deleteRecursively()
+  }
+
+  @Test
+  fun `settings screen shows online cover and lyrics auto fetch toggles`() {
+    composeTestRule.onNodeWithTag("settings_button").performClick()
+    composeTestRule.onNodeWithText("Reproductor y búsquedas en línea").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithText("Buscar carátulas automáticamente").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithText("Buscar letras (.lrc) automáticamente").performScrollTo().assertIsDisplayed()
   }
 }
 

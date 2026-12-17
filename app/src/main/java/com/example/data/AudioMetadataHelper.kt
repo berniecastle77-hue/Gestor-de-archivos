@@ -44,6 +44,12 @@ object AudioMetadataHelper {
 
   fun hasKnownNoArt(item: FileItem): Boolean = noArtCache.get(cacheKey(item)) == true
 
+  fun overrideCachedThumbnail(item: FileItem, bitmap: Bitmap) {
+    val key = cacheKey(item)
+    noArtCache.remove(key)
+    thumbCache.put(key, bitmap)
+  }
+
   suspend fun loadAudioThumbnail(
     context: Context,
     item: FileItem,

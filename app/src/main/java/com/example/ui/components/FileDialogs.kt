@@ -848,8 +848,12 @@ fun SettingsScreen(
   hasAllFilesAccess: Boolean,
   hasNotificationPermission: Boolean,
   shizukuState: ShizukuState,
+  autoFetchCoverArt: Boolean = true,
+  autoFetchLyrics: Boolean = true,
   onSetThemeMode: (ThemeMode) -> Unit,
   onSetShowHidden: (Boolean) -> Unit,
+  onSetAutoFetchCoverArt: (Boolean) -> Unit = {},
+  onSetAutoFetchLyrics: (Boolean) -> Unit = {},
   onRequestAllFilesAccess: () -> Unit,
   onRequestNotificationPermission: () -> Unit,
   onRequestShizuku: () -> Unit,
@@ -927,6 +931,53 @@ fun SettingsScreen(
             )
           }
           Switch(checked = showHiddenFiles, onCheckedChange = onSetShowHidden)
+        }
+      }
+
+      Text("Reproductor y búsquedas en línea", style = MaterialTheme.typography.titleMedium)
+      Surface(
+        shape = RoundedCornerShape(16.dp),
+        tonalElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable { onSetAutoFetchCoverArt(!autoFetchCoverArt) },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+              Text("Buscar carátulas automáticamente", style = MaterialTheme.typography.titleSmall)
+              Text(
+                "Consulta iTunes y Cover Art Archive si el archivo no tiene portada",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(checked = autoFetchCoverArt, onCheckedChange = onSetAutoFetchCoverArt)
+          }
+
+          HorizontalDivider()
+
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable { onSetAutoFetchLyrics(!autoFetchLyrics) },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+              Text("Buscar letras (.lrc) automáticamente", style = MaterialTheme.typography.titleSmall)
+              Text(
+                "Consulta LRCLIB si no existe un archivo .lrc local",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(checked = autoFetchLyrics, onCheckedChange = onSetAutoFetchLyrics)
+          }
         }
       }
 

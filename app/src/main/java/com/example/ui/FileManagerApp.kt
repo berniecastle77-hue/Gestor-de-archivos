@@ -91,6 +91,7 @@ import com.example.ui.components.FontPreviewScreen
 import com.example.ui.components.GlobalSearchScreen
 import com.example.ui.components.HexViewerScreen
 import com.example.ui.components.ImagePreviewScreen
+import com.example.ui.components.MiniAudioPlayerBar
 import com.example.ui.components.PdfViewerEditorScreen
 import com.example.ui.components.PropertiesScreen
 import com.example.ui.components.SettingsScreen
@@ -134,8 +135,12 @@ fun FileManagerApp(
   val previewPdfItem by viewModel.previewPdfItem.collectAsStateWithLifecycle()
   val isSavingPdf by viewModel.isSavingPdf.collectAsStateWithLifecycle()
   val pdfSaveVersion by viewModel.pdfSaveVersion.collectAsStateWithLifecycle()
-  val previewAudioItem by viewModel.previewAudioItem.collectAsStateWithLifecycle()
-  val audioQueue by viewModel.audioQueue.collectAsStateWithLifecycle()
+  val audioPlaybackState by viewModel.audioPlaybackState.collectAsStateWithLifecycle()
+  val isAudioPlayerExpanded by viewModel.isAudioPlayerExpanded.collectAsStateWithLifecycle()
+  val playlists by viewModel.playlists.collectAsStateWithLifecycle()
+  val playbackHistory by viewModel.playbackHistory.collectAsStateWithLifecycle()
+  val autoFetchCoverArt by viewModel.autoFetchCoverArt.collectAsStateWithLifecycle()
+  val autoFetchLyrics by viewModel.autoFetchLyrics.collectAsStateWithLifecycle()
   val previewVideoItem by viewModel.previewVideoItem.collectAsStateWithLifecycle()
   val previewCsvItem by viewModel.previewCsvItem.collectAsStateWithLifecycle()
   val previewFontItem by viewModel.previewFontItem.collectAsStateWithLifecycle()
@@ -444,6 +449,17 @@ fun FileManagerApp(
           }
         }
       },
+      bottomBar = {
+        if (audioPlaybackState.currentItem != null && !isAudioPlayerExpanded) {
+          MiniAudioPlayerBar(
+            state = audioPlaybackState,
+            onExpand = { viewModel.expandAudioPlayer() },
+            onTogglePlayPause = { viewModel.toggleAudioPlayPause() },
+            onNext = { viewModel.skipToNextAudio() },
+            onDismiss = { viewModel.dismissAudioMiniPlayer() },
+          )
+        }
+      },
     ) { innerPadding ->
       Column(
         modifier = Modifier
@@ -601,8 +617,12 @@ fun FileManagerApp(
         hasAllFilesAccess = hasAllFilesAccess,
         hasNotificationPermission = hasNotificationPermission,
         shizukuState = shizukuState,
+        autoFetchCoverArt = autoFetchCoverArt,
+        autoFetchLyrics = autoFetchLyrics,
         onSetThemeMode = { viewModel.setThemeMode(it) },
         onSetShowHidden = { viewModel.setShowHiddenFiles(it) },
+        onSetAutoFetchCoverArt = { viewModel.setAutoFetchCoverArt(it) },
+        onSetAutoFetchLyrics = { viewModel.setAutoFetchLyrics(it) },
         onRequestAllFilesAccess = requestAllFilesAccess,
         onRequestNotificationPermission = requestNotifications,
         onRequestShizuku = { viewModel.requestShizukuAccess() },
@@ -658,14 +678,52 @@ fun FileManagerApp(
       )
     }
 
-    previewAudioItem?.let { item ->
+    if (isAudioPlayerExpanded && audioPlaybackState.currentItem != null) {
+      val currentAudio = audioPlaybackState.currentItem!!
       AudioPlayerScreen(
-        item = item,
-        queue = audioQueue,
-        onSelectTrack = { viewModel.selectAudioTrack(it) },
-        onOpenExternal = { viewModel.openWithSystemApp(item) },
-        onShare = { viewModel.shareItem(item) },
-        onClose = { viewModel.closeAudioPreview() },
+        playbackState = audioPlaybackState,
+        playlists = playlists,
+        playbackHistory = playbackHistory,
+        autoFetchCoverArt = autoFetchCoverArt,
+        autoFetchLyrics = autoFetchLyrics,
+        onSkipToQueueIndex = { viewModel.skipToAudioQueueIndex(it) },
+        onTogglePlayPause = { viewModel.toggleAudioPlayPause() },
+        onSeekTo = { viewModel.seekAudioTo(it) },
+        onPrevious = { viewModel.skipToPreviousAudio() },
+        onNext = { viewModel.skipToNextAudio() },
+        onCycleSpeed = { viewModel.cycleAudioSpeed() },
+        onToggleShuffle = { viewModel.toggleAudioShuffle() },
+        onCycleRepeat = { viewModel.cycleAudioRepeat() },
+        onOpenExternal = { viewModel.openWithSystemApp(currentAudio) },
+        onShare = { viewModel.shareItem(currentAudio) },
+        onMinimize = { viewModel.minimizeAudioPlayer() },
+        onLoadLrc = { viewModel.loadLyricsForAudio(it) },
+        onLoadLrcFileItem = { viewModel.loadLrcFromFileItem(it) },
+        onLoadLrcUri = { viewModel.loadLrcFromUri(it) },
+        onSaveLrc = { targetItem, content -> viewModel.saveLyricsForAudio(targetItem, content) },
+        onAutoLookupOnline = { targetItem, meta, needCover, needLyrics ->
+          viewModel.autoLookupOnlineForTrack(targetItem, meta, needCover, needLyrics)
+        },
+        onSearchOnlineCovers = { title, artist, album, q ->
+          viewModel.searchOnlineCovers(title, artist, album, q)
+        },
+        onApplyOnlineCover = { targetItem, cand, saveToFolder ->
+          viewModel.applyOnlineCover(targetItem, cand, saveToFolder)
+        },
+        onSearchOnlineLyrics = { title, artist, album, durSec, q ->
+          viewModel.searchOnlineLyrics(title, artist, album, durSec, q)
+        },
+        onCacheOnlineLyrics = { targetItem, text, synced, src ->
+          viewModel.cacheOnlineLyrics(targetItem, text, synced, src)
+        },
+        onCreatePlaylist = { name, tracks -> viewModel.createPlaylist(name, tracks) },
+        onDeletePlaylist = { viewModel.deletePlaylist(it) },
+        onAddTrackToPlaylist = { pid, trk -> viewModel.addTrackToPlaylist(pid, trk) },
+        onRemoveTrackFromPlaylist = { viewModel.removeTrackFromPlaylist(it) },
+        observePlaylistTracks = { viewModel.observePlaylistTracks(it) },
+        onPlayPlaylist = { viewModel.playPlaylist(it) },
+        onPlayHistoryEntry = { entry, resume -> viewModel.playHistoryEntry(entry, resume) },
+        onClearHistory = { viewModel.clearPlaybackHistory() },
       )
     }
 

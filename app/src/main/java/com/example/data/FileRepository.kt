@@ -34,6 +34,13 @@ sealed interface TransferResult {
   data class Error(val message: String) : TransferResult
 }
 
+data class LrcLoadResult(
+  val rawText: String?,
+  val sourceLabel: String?,
+  val resolvedPath: String?,
+  val nearbyLrcFiles: List<FileItem> = emptyList(),
+)
+
 class FileRepository(
   private val context: Context,
   private val prefs: PreferencesRepository,
@@ -1636,6 +1643,218 @@ class FileRepository(
       }
       if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
     }.getOrNull()
+  }
+
+  suspend fun readUriText(uri: Uri): Result<String> = withContext(Dispatchers.IO) {
+    runCatching {
+      context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+        it.readText()
+      } ?: error("No se pudo leer el archivo seleccionado")
+    }
+  }
+
+  suspend fun loadLyricsForAudio(item: FileItem): LrcLoadResult = withContext(Dispatchers.IO) {
+    val baseName = item.name.substringBeforeLast('.').ifBlank { item.name }
+    val targetFileName = "$baseName.lrc"
+    val remotePath = item.shizukuOriginalPath ?: item.path
+
+    if (item.isShizukuPath || isShizukuTargetPath(remotePath)) {
+      if (!shizuku.state.value.isReady) {
+        return@withContext LrcLoadResult(null, null, null, emptyList())
+      }
+      val parentDir = File(remotePath).parentFile?.absolutePath ?: item.parentPath
+      val siblings = shizuku.listDirectory(parentDir, emptySet(), false).getOrDefault(emptyList())
+      val nearby = siblings.filter { !it.isDirectory && it.extension.equals("lrc", ignoreCase = true) }
+      val matched = nearby.firstOrNull { it.name.equals(targetFileName, ignoreCase = true) }
+      val raw = matched?.let { lrc ->
+        shizuku.readBytesFromShizuku(lrc.path, 512 * 1024).getOrNull()?.toString(Charsets.UTF_8)
+      }
+      return@withContext LrcLoadResult(
+        rawText = raw,
+        sourceLabel = matched?.name,
+        resolvedPath = matched?.path,
+        nearbyLrcFiles = nearby,
+      )
+    }
+
+    if (item.isSafUri) {
+      val nearby = if (item.safTreeUri != null) {
+        val treeUri = Uri.parse(item.safTreeUri)
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val guessedParent = item.safDocumentId
+          ?.takeIf { it.contains('/') && it != rootDocId }
+          ?.substringBeforeLast('/')
+          ?: rootDocId
+        runCatching { listSafDirectory(item.safTreeUri, guessedParent, emptySet()) }
+          .getOrDefault(emptyList())
+          .filter { !it.isDirectory && it.extension.equals("lrc", ignoreCase = true) }
+      } else {
+        emptyList()
+      }
+      val matched = nearby.firstOrNull { it.name.equals(targetFileName, ignoreCase = true) }
+      if (matched != null) {
+        val raw = readTextContent(matched).getOrNull()
+        if (raw != null) {
+          return@withContext LrcLoadResult(raw, matched.name, matched.path, nearby)
+        }
+      }
+      val fallbackFile = findLocalLrcCaseInsensitive(File(documentsDir, "Lyrics"), targetFileName)
+      val fallbackRaw = fallbackFile?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
+      return@withContext LrcLoadResult(
+        rawText = fallbackRaw,
+        sourceLabel = fallbackFile?.name,
+        resolvedPath = fallbackFile?.absolutePath,
+        nearbyLrcFiles = nearby,
+      )
+    }
+
+    val parentDir = File(item.path).parentFile
+    val nearbyFiles = parentDir
+      ?.listFiles()
+      ?.filter { !it.isDirectory && it.extension.equals("lrc", ignoreCase = true) }
+      ?.sortedBy { it.name.lowercase() }
+      .orEmpty()
+    val nearbyItems = nearbyFiles.map { it.toFileItem(emptySet()) }
+    val matchedFile = findLocalLrcCaseInsensitive(parentDir, targetFileName)
+      ?: findLocalLrcCaseInsensitive(File(documentsDir, "Lyrics"), targetFileName)
+    val raw = matchedFile?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
+    LrcLoadResult(
+      rawText = raw,
+      sourceLabel = matchedFile?.name,
+      resolvedPath = matchedFile?.absolutePath,
+      nearbyLrcFiles = nearbyItems,
+    )
+  }
+
+  suspend fun saveLyricsForAudio(item: FileItem, lrcContent: String): Result<String> = withContext(Dispatchers.IO) {
+    runCatching {
+      val baseName = item.name.substringBeforeLast('.').ifBlank { item.name }
+      val targetFileName = "$baseName.lrc"
+      val remotePath = item.shizukuOriginalPath ?: item.path
+
+      if (item.isShizukuPath || isShizukuTargetPath(remotePath)) {
+        require(shizuku.state.value.isReady) { "Conecta Shizuku para guardar el archivo .lrc" }
+        val parentDir = File(remotePath).parentFile?.absolutePath ?: item.parentPath
+        val destPath = "${parentDir.trimEnd('/')}/$targetFileName"
+        shizuku.writeBytesToShizuku(destPath, lrcContent.toByteArray(Charsets.UTF_8)).getOrThrow()
+        return@runCatching targetFileName
+      }
+
+      if (item.isSafUri) {
+        if (item.safTreeUri != null) {
+          val treeUri = Uri.parse(item.safTreeUri)
+          val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+          val parentDocId = item.safDocumentId
+            ?.takeIf { it.contains('/') && it != rootDocId }
+            ?.substringBeforeLast('/')
+            ?: rootDocId
+          val existing = runCatching { listSafDirectory(item.safTreeUri, parentDocId, emptySet()) }
+            .getOrDefault(emptyList())
+            .firstOrNull { !it.isDirectory && it.name.equals(targetFileName, ignoreCase = true) }
+          val savedViaSaf = runCatching {
+            val targetDocUri = if (existing != null) {
+              Uri.parse(existing.path)
+            } else {
+              val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+              DocumentsContract.createDocument(context.contentResolver, parentUri, "text/plain", targetFileName)
+            }
+            if (targetDocUri != null) {
+              context.contentResolver.openOutputStream(targetDocUri, "wt")?.use { out ->
+                out.write(lrcContent.toByteArray(Charsets.UTF_8))
+              } ?: error("No se pudo escribir en SAF")
+              true
+            } else {
+              false
+            }
+          }.getOrDefault(false)
+          if (savedViaSaf) {
+            return@runCatching targetFileName
+          }
+        }
+        val fallbackDir = File(documentsDir, "Lyrics").apply { mkdirs() }
+        val target = findLocalLrcCaseInsensitive(fallbackDir, targetFileName) ?: File(fallbackDir, targetFileName)
+        target.writeText(lrcContent, Charsets.UTF_8)
+        return@runCatching "Documentos/Lyrics/${target.name}"
+      }
+
+      val parentDir = File(item.path).parentFile ?: musicDir
+      if (!parentDir.exists()) parentDir.mkdirs()
+      val target = findLocalLrcCaseInsensitive(parentDir, targetFileName) ?: File(parentDir, targetFileName)
+      target.writeText(lrcContent, Charsets.UTF_8)
+      target.name
+    }
+  }
+
+  suspend fun saveCoverArtForAudio(item: FileItem, imageBytes: ByteArray): Result<String> = withContext(Dispatchers.IO) {
+    runCatching {
+      val targetFileName = "cover.jpg"
+      val remotePath = item.shizukuOriginalPath ?: item.path
+
+      val savedLabel = when {
+        item.isShizukuPath || isShizukuTargetPath(remotePath) -> {
+          require(shizuku.state.value.isReady) { "Conecta Shizuku para guardar cover.jpg" }
+          val parentDir = File(remotePath).parentFile?.absolutePath ?: item.parentPath
+          val destPath = "${parentDir.trimEnd('/')}/$targetFileName"
+          shizuku.writeBytesToShizuku(destPath, imageBytes).getOrThrow()
+          targetFileName
+        }
+        item.isSafUri -> {
+          var writtenLabel: String? = null
+          if (item.safTreeUri != null) {
+            val treeUri = Uri.parse(item.safTreeUri)
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocId = item.safDocumentId
+              ?.takeIf { it.contains('/') && it != rootDocId }
+              ?.substringBeforeLast('/')
+              ?: rootDocId
+            val existing = runCatching { listSafDirectory(item.safTreeUri, parentDocId, emptySet()) }
+              .getOrDefault(emptyList())
+              .firstOrNull { !it.isDirectory && it.name.equals(targetFileName, ignoreCase = true) }
+            val ok = runCatching {
+              val targetDocUri = if (existing != null) {
+                Uri.parse(existing.path)
+              } else {
+                val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+                DocumentsContract.createDocument(context.contentResolver, parentUri, "image/jpeg", targetFileName)
+              }
+              if (targetDocUri != null) {
+                context.contentResolver.openOutputStream(targetDocUri, "wt")?.use { out ->
+                  out.write(imageBytes)
+                } ?: error("No se pudo escribir cover.jpg en SAF")
+                true
+              } else false
+            }.getOrDefault(false)
+            if (ok) writtenLabel = targetFileName
+          }
+          if (writtenLabel != null) {
+            writtenLabel
+          } else {
+            val fallbackDir = File(imagesDir, "Covers").apply { mkdirs() }
+            val baseName = item.name.substringBeforeLast('.').ifBlank { item.name }
+            val safeFile = File(fallbackDir, "${baseName}_cover.jpg")
+            safeFile.writeBytes(imageBytes)
+            "Imágenes/Covers/${safeFile.name}"
+          }
+        }
+        else -> {
+          val parentDir = File(item.path).parentFile ?: musicDir
+          if (!parentDir.exists()) parentDir.mkdirs()
+          val target = File(parentDir, targetFileName)
+          target.writeBytes(imageBytes)
+          target.name
+        }
+      }
+
+      BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)?.let { bmp ->
+        AudioMetadataHelper.overrideCachedThumbnail(item, bmp)
+      }
+      savedLabel
+    }
+  }
+
+  private fun findLocalLrcCaseInsensitive(dir: File?, targetFileName: String): File? {
+    if (dir == null || !dir.exists() || !dir.isDirectory) return null
+    return dir.listFiles()?.firstOrNull { !it.isDirectory && it.name.equals(targetFileName, ignoreCase = true) }
   }
 
   private fun sha256OfFile(file: File): String? = runCatching {

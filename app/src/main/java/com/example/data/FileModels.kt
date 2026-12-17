@@ -204,7 +204,7 @@ object FileFormatters {
       "mp3", "wav", "ogg", "m4a", "flac", "aac", "opus", "wma", "amr", "mid", "midi" -> FileType.AUDIO
       "pdf" -> FileType.PDF
       "csv", "tsv", "xls", "xlsx", "ods" -> FileType.SPREADSHEET
-      "doc", "docx", "odt", "rtf", "ppt", "pptx", "odp", "epub" -> FileType.DOCUMENT
+      "doc", "docx", "odt", "rtf", "ppt", "pptx", "odp", "epub", "lrc" -> FileType.DOCUMENT
       "apk", "aab", "apks" -> FileType.APK
       "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "jar", "iso" -> FileType.ARCHIVE
       "ttf", "otf", "woff", "woff2" -> FileType.FONT
@@ -222,7 +222,7 @@ object FileFormatters {
       "c", "cpp", "cc", "h", "hpp", "cs", "go", "rs", "rb", "php", "swift", "dart",
       "sh", "bash", "zsh", "bat", "ps1", "gradle", "html", "htm", "css", "scss", "sass",
       "log", "yaml", "yml", "toml", "ini", "conf", "cfg", "properties", "sql", "env", "gitignore",
-      "pro", "svg", "csv", "tsv", "rtf",
+      "pro", "svg", "csv", "tsv", "rtf", "lrc",
     )
 
   fun guessMimeType(name: String): String {
@@ -263,7 +263,7 @@ object FileFormatters {
       "epub" -> "application/epub+zip"
       "ttf" -> "font/ttf"
       "otf" -> "font/otf"
-      "txt", "log", "ini", "conf", "cfg", "properties", "env", "kt", "java", "py", "c", "cpp", "sh" -> "text/plain"
+      "txt", "log", "lrc", "ini", "conf", "cfg", "properties", "env", "kt", "java", "py", "c", "cpp", "sh" -> "text/plain"
       "md", "markdown" -> "text/markdown"
       "json" -> "application/json"
       "xml" -> "text/xml"

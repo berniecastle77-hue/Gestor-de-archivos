@@ -3,6 +3,7 @@ package com.example.ui.viewmodel
 import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
@@ -14,6 +15,8 @@ import com.example.data.ApkInstallerEngine
 import com.example.data.ApkSummary
 import com.example.data.AppNotificationManager
 import com.example.data.ArchiveEntryInfo
+import com.example.data.AudioLibraryRepository
+import com.example.data.AudioTrackMetadata
 import com.example.data.ClipboardState
 import com.example.data.ConflictStrategy
 import com.example.data.DragOperationMode
@@ -24,7 +27,15 @@ import com.example.data.FileItem
 import com.example.data.FileRepository
 import com.example.data.FileType
 import com.example.data.InstalledAppInfo
+import com.example.data.LrcLoadResult
+import com.example.data.OnlineAutoLookupResult
+import com.example.data.OnlineCoverCandidate
+import com.example.data.OnlineLyricsCandidate
+import com.example.data.OnlineMediaLookupRepository
 import com.example.data.PdfPageModel
+import com.example.data.PlaybackHistoryEntity
+import com.example.data.PlaylistTrackEntity
+import com.example.data.PlaylistWithCount
 import com.example.data.PreferencesRepository
 import com.example.data.SafLinkedFolder
 import com.example.data.SortField
@@ -35,6 +46,9 @@ import com.example.data.ThemeMode
 import com.example.data.TransferResult
 import com.example.data.UndoAction
 import com.example.data.ViewMode
+import com.example.media.AudioPlaybackController
+import com.example.media.AudioPlaybackService
+import com.example.media.AudioPlaybackUiState
 import com.example.shizuku.ShizukuBridgeManager
 import com.example.shizuku.ShizukuConnectionStatus
 import com.example.shizuku.ShizukuState
@@ -45,6 +59,9 @@ import com.example.ui.state.PaneId
 import com.example.ui.state.PaneLocation
 import com.example.ui.state.PaneUiState
 import java.io.File
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -74,8 +91,13 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
 
   private val prefs = PreferencesRepository(application)
   private val repo = FileRepository(application, prefs)
+  private val audioLibraryRepo = AudioLibraryRepository(application)
+  private val onlineMediaRepo = OnlineMediaLookupRepository()
+  private val audioPlaybackController = AudioPlaybackController(application, viewModelScope, prefs, audioLibraryRepo)
   private val notificationManager = AppNotificationManager(application)
   private val apkEngine = ApkInstallerEngine(application)
+
+  private val autoCheckedTrackKeys = mutableSetOf<String>()
 
   val dragDropController = DragDropController()
 
@@ -157,11 +179,22 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
   private val _pdfSaveVersion = MutableStateFlow(0)
   val pdfSaveVersion: StateFlow<Int> = _pdfSaveVersion.asStateFlow()
 
-  private val _previewAudioItem = MutableStateFlow<FileItem?>(null)
-  val previewAudioItem: StateFlow<FileItem?> = _previewAudioItem.asStateFlow()
+  val audioPlaybackState: StateFlow<AudioPlaybackUiState> = audioPlaybackController.uiState
 
-  private val _audioQueue = MutableStateFlow<List<FileItem>>(emptyList())
-  val audioQueue: StateFlow<List<FileItem>> = _audioQueue.asStateFlow()
+  private val _isAudioPlayerExpanded = MutableStateFlow(false)
+  val isAudioPlayerExpanded: StateFlow<Boolean> = _isAudioPlayerExpanded.asStateFlow()
+
+  val playlists: StateFlow<List<PlaylistWithCount>> =
+    audioLibraryRepo.playlistsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+  val playbackHistory: StateFlow<List<PlaybackHistoryEntity>> =
+    audioLibraryRepo.recentHistoryFlow.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+  val autoFetchCoverArt: StateFlow<Boolean> =
+    prefs.autoFetchCoverArtFlow.stateIn(viewModelScope, SharingStarted.Eagerly, true)
+
+  val autoFetchLyrics: StateFlow<Boolean> =
+    prefs.autoFetchLyricsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, true)
 
   private val _previewVideoItem = MutableStateFlow<FileItem?>(null)
   val previewVideoItem: StateFlow<FileItem?> = _previewVideoItem.asStateFlow()
@@ -271,6 +304,7 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
 
   override fun onCleared() {
     super.onCleared()
+    audioPlaybackController.release()
     (repo.shizuku as? ShizukuBridgeManager)?.dispose()
   }
 
@@ -532,12 +566,16 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
       FileType.AUDIO -> {
         val paneAudio = getPaneState(paneId).visibleItems.filter { !it.isDirectory && it.fileType == FileType.AUDIO }
         val searchAudio = _globalSearchResults.value.filter { !it.isDirectory && it.fileType == FileType.AUDIO }
-        _audioQueue.value = when {
+        val queue = when {
           paneAudio.any { it.id == item.id } -> paneAudio
           searchAudio.any { it.id == item.id } -> searchAudio
           else -> listOf(item)
         }
-        openStagedOrDirect(item) { _previewAudioItem.value = it }
+        openStagedOrDirect(item) { staged ->
+          val finalQueue = queue.map { q -> if (q.id == item.id) staged else q }
+          audioPlaybackController.playTrack(staged, finalQueue)
+          _isAudioPlayerExpanded.value = true
+        }
       }
       FileType.VIDEO -> openStagedOrDirect(item) { _previewVideoItem.value = it }
       FileType.FONT -> openStagedOrDirect(item) { _previewFontItem.value = it }
@@ -1028,13 +1066,244 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
     }
   }
 
-  fun selectAudioTrack(item: FileItem) {
-    openStagedOrDirect(item) { _previewAudioItem.value = it }
+  fun handleIncomingIntent(intent: Intent?) {
+    if (intent?.getBooleanExtra(AudioPlaybackService.EXTRA_OPEN_AUDIO_PLAYER, false) == true) {
+      if (audioPlaybackState.value.currentItem != null) {
+        _isAudioPlayerExpanded.value = true
+      }
+    }
   }
 
-  fun closeAudioPreview() {
-    _previewAudioItem.value = null
-    _audioQueue.value = emptyList()
+  fun expandAudioPlayer() {
+    if (audioPlaybackState.value.currentItem != null) {
+      _isAudioPlayerExpanded.value = true
+    }
+  }
+
+  fun minimizeAudioPlayer() {
+    _isAudioPlayerExpanded.value = false
+  }
+
+  fun dismissAudioMiniPlayer() {
+    _isAudioPlayerExpanded.value = false
+    audioPlaybackController.stopAndDismiss()
+  }
+
+  fun toggleAudioPlayPause() = audioPlaybackController.togglePlayPause()
+
+  fun seekAudioTo(positionMs: Long) = audioPlaybackController.seekTo(positionMs)
+
+  fun skipToPreviousAudio() = audioPlaybackController.skipToPrevious()
+
+  fun skipToNextAudio() = audioPlaybackController.skipToNext()
+
+  fun skipToAudioQueueIndex(index: Int) = audioPlaybackController.skipToQueueIndex(index)
+
+  fun cycleAudioSpeed() = audioPlaybackController.cyclePlaybackSpeed()
+
+  fun toggleAudioShuffle() = audioPlaybackController.toggleShuffle()
+
+  fun cycleAudioRepeat() = audioPlaybackController.cycleRepeatMode()
+
+  suspend fun loadLyricsForAudio(item: FileItem): LrcLoadResult = repo.loadLyricsForAudio(item)
+
+  suspend fun loadLrcFromFileItem(item: FileItem): Result<String> = repo.readTextContent(item)
+
+  suspend fun loadLrcFromUri(uri: Uri): Result<String> = repo.readUriText(uri)
+
+  suspend fun saveLyricsForAudio(item: FileItem, lrcContent: String): Result<String> {
+    val result = repo.saveLyricsForAudio(item, lrcContent)
+    result.onSuccess { savedLabel ->
+      audioLibraryRepo.saveCachedLyrics(item, lrcContent, true, savedLabel)
+      emitMessage("Letra guardada: $savedLabel")
+      refreshAll()
+    }.onFailure { err ->
+      emitMessage(err.message ?: "No se pudo guardar el archivo .lrc")
+    }
+    return result
+  }
+
+  suspend fun autoLookupOnlineForTrack(
+    item: FileItem,
+    metadata: AudioTrackMetadata?,
+    needCover: Boolean,
+    needLyrics: Boolean,
+  ): OnlineAutoLookupResult {
+    val cached = audioLibraryRepo.getCachedEntry(item)
+    var lyricsText = if (needLyrics) cached?.cachedLyrics?.takeIf { it.isNotBlank() } else null
+    var lyricsSynced = cached?.lyricsSynced ?: false
+    var lyricsSource = cached?.lyricsSource
+    var coverUpdated = false
+
+    val stillNeedCover = needCover && cached?.coverLocalPath == null
+    val stillNeedLyrics = needLyrics && lyricsText == null
+    val cacheKey = audioLibraryRepo.trackCacheKey(item)
+    if ((!stillNeedCover && !stillNeedLyrics) || cacheKey in autoCheckedTrackKeys) {
+      return OnlineAutoLookupResult(
+        lyricsText = lyricsText,
+        lyricsSynced = lyricsSynced,
+        lyricsSource = lyricsSource,
+        coverUpdated = false,
+      )
+    }
+    autoCheckedTrackKeys.add(cacheKey)
+
+    val parsed = OnlineMediaLookupRepository.parseTrackQuery(item.name, metadata)
+    coroutineScope {
+      val coverTask = if (stillNeedCover) {
+        async {
+          val list = onlineMediaRepo.searchCoverArt(parsed.title, parsed.artist, parsed.album).getOrDefault(emptyList())
+          for (cand in list.take(3)) {
+            val bytes = onlineMediaRepo.downloadImageBytes(cand.artworkUrl).getOrNull() ?: continue
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
+            audioLibraryRepo.saveCachedCover(item, bytes, cand.artworkUrl, cand.source)
+            audioPlaybackController.updateActiveCoverArt(item, bmp)
+            return@async true
+          }
+          false
+        }
+      } else null
+
+      val lyricsTask = if (stillNeedLyrics) {
+        async {
+          val durationSec = metadata?.durationMs?.takeIf { it > 0L }?.let { (it / 1000L).toInt() }
+          val list = onlineMediaRepo.searchLyrics(
+            title = parsed.title,
+            artist = parsed.artist,
+            album = parsed.album,
+            durationSec = durationSec,
+          ).getOrDefault(emptyList())
+          val best = list.firstOrNull()
+          if (best != null && best.bestText.isNotBlank()) {
+            audioLibraryRepo.saveCachedLyrics(item, best.bestText, best.hasSynced, best.source)
+            Triple(best.bestText, best.hasSynced, "${best.source} (en línea)")
+          } else {
+            null
+          }
+        }
+      } else null
+
+      coverUpdated = coverTask?.await() ?: false
+      val fetchedLyrics = lyricsTask?.await()
+      if (fetchedLyrics != null) {
+        lyricsText = fetchedLyrics.first
+        lyricsSynced = fetchedLyrics.second
+        lyricsSource = fetchedLyrics.third
+      }
+    }
+
+    return OnlineAutoLookupResult(
+      lyricsText = lyricsText,
+      lyricsSynced = lyricsSynced,
+      lyricsSource = lyricsSource,
+      coverUpdated = coverUpdated,
+    )
+  }
+
+  suspend fun searchOnlineCovers(
+    title: String?,
+    artist: String?,
+    album: String?,
+    freeQuery: String?,
+  ): Result<List<OnlineCoverCandidate>> = onlineMediaRepo.searchCoverArt(title, artist, album, freeQuery)
+
+  suspend fun applyOnlineCover(
+    item: FileItem,
+    candidate: OnlineCoverCandidate,
+    saveToFolder: Boolean,
+  ): Result<String> {
+    val bytesResult = onlineMediaRepo.downloadImageBytes(candidate.artworkUrl)
+    val bytes = bytesResult.getOrElse { return Result.failure(it) }
+    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+      ?: return Result.failure(IllegalStateException("No se pudo decodificar la imagen"))
+
+    audioLibraryRepo.saveCachedCover(item, bytes, candidate.artworkUrl, candidate.source)
+    audioPlaybackController.updateActiveCoverArt(item, bmp)
+
+    return if (saveToFolder) {
+      repo.saveCoverArtForAudio(item, bytes).onSuccess {
+        refreshAll()
+      }.map { saved ->
+        "Portada guardada: $saved"
+      }
+    } else {
+      Result.success("Portada aplicada desde ${candidate.source}")
+    }
+  }
+
+  suspend fun searchOnlineLyrics(
+    title: String?,
+    artist: String?,
+    album: String?,
+    durationSec: Int?,
+    freeQuery: String?,
+  ): Result<List<OnlineLyricsCandidate>> = onlineMediaRepo.searchLyrics(title, artist, album, durationSec, freeQuery)
+
+  suspend fun cacheOnlineLyrics(item: FileItem, text: String, isSynced: Boolean, source: String) {
+    audioLibraryRepo.saveCachedLyrics(item, text, isSynced, source)
+  }
+
+  fun createPlaylist(name: String, tracks: List<FileItem>) {
+    viewModelScope.launch {
+      audioLibraryRepo.createPlaylist(name, tracks)
+        .onSuccess { emitMessage("Lista \"$name\" guardada") }
+        .onFailure { emitMessage(it.message ?: "No se pudo crear la lista") }
+    }
+  }
+
+  fun deletePlaylist(playlistId: Long) {
+    viewModelScope.launch {
+      audioLibraryRepo.deletePlaylist(playlistId)
+      emitMessage("Lista eliminada")
+    }
+  }
+
+  fun addTrackToPlaylist(playlistId: Long, item: FileItem) {
+    viewModelScope.launch {
+      audioLibraryRepo.addTracksToPlaylist(playlistId, listOf(item))
+      emitMessage("Añadida a la lista")
+    }
+  }
+
+  fun removeTrackFromPlaylist(entryId: Long) {
+    viewModelScope.launch {
+      audioLibraryRepo.removeTrackFromPlaylist(entryId)
+    }
+  }
+
+  fun observePlaylistTracks(playlistId: Long): Flow<List<PlaylistTrackEntity>> =
+    audioLibraryRepo.tracksForPlaylistFlow(playlistId)
+
+  fun playPlaylist(playlistId: Long) {
+    viewModelScope.launch {
+      val tracks = audioLibraryRepo.getPlaylistTracksOnce(playlistId)
+      if (tracks.isEmpty()) {
+        emitMessage("La lista está vacía")
+        return@launch
+      }
+      val first = tracks.first()
+      openStagedOrDirect(first) { staged ->
+        val queue = tracks.map { if (it.id == first.id) staged else it }
+        audioPlaybackController.playQueue(queue, 0, 0L)
+        _isAudioPlayerExpanded.value = true
+      }
+    }
+  }
+
+  fun playHistoryEntry(entry: PlaybackHistoryEntity, resumeSavedPosition: Boolean) {
+    val item = with(audioLibraryRepo) { entry.toFileItem() }
+    val pos = if (resumeSavedPosition) entry.lastPositionMs else 0L
+    openStagedOrDirect(item) { staged ->
+      audioPlaybackController.playTrack(staged, listOf(staged), pos)
+      _isAudioPlayerExpanded.value = true
+    }
+  }
+
+  fun clearPlaybackHistory() {
+    viewModelScope.launch {
+      audioLibraryRepo.clearHistory()
+      emitMessage("Historial limpiado")
+    }
   }
 
   fun closeVideoPreview() {
@@ -1355,6 +1624,14 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
 
   fun setShowHiddenFiles(show: Boolean) {
     viewModelScope.launch { prefs.setShowHidden(show) }
+  }
+
+  fun setAutoFetchCoverArt(enabled: Boolean) {
+    viewModelScope.launch { prefs.setAutoFetchCoverArt(enabled) }
+  }
+
+  fun setAutoFetchLyrics(enabled: Boolean) {
+    viewModelScope.launch { prefs.setAutoFetchLyrics(enabled) }
   }
 
   private fun getPaneState(paneId: PaneId): PaneUiState =
