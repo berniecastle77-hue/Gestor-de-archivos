@@ -67,7 +67,6 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -259,10 +258,9 @@ fun AudioPlayerScreen(
   }
 
   val hasUnsavedLrcChanges = rawLrcText.isNotBlank() && rawLrcText != savedLrcSnapshot
-  val activeLineIndex by remember {
-    derivedStateOf {
-      LrcParser.findActiveLineIndex(lrcDoc.lines, positionMs.toLong(), lrcDoc.offsetMs)
-    }
+  val effectivePositionMs = if (isScrubbing) scrubPositionMs.toLong() else playbackState.positionMs.coerceAtLeast(0L)
+  val activeLineIndex = remember(lrcDoc, effectivePositionMs) {
+    LrcParser.findActiveLineIndex(lrcDoc.lines, effectivePositionMs, lrcDoc.offsetMs)
   }
 
   val importLrcLauncher = rememberLauncherForActivityResult(
@@ -900,6 +898,8 @@ fun AudioPlayerScreen(
             LrcLyricsPlaybackView(
               lrcDoc = lrcDoc,
               activeLineIndex = activeLineIndex,
+              positionMs = if (isScrubbing) scrubPositionMs.toLong() else positionMs.toLong(),
+              durationMs = durationMs.toLong(),
               lrcSourceLabel = lrcSourceLabel,
               nearbyLrcFiles = nearbyLrcFiles,
               accentColor = accentColor,

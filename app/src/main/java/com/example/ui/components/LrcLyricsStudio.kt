@@ -1,5 +1,7 @@
 package com.example.ui.components
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -34,6 +36,7 @@ import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Schedule
@@ -57,18 +60,32 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.AudioEnergyProfile
@@ -76,6 +93,10 @@ import com.example.data.FileItem
 import com.example.data.LrcDocument
 import com.example.data.LrcParser
 import com.example.data.LrcSyncEngine
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 enum class LrcStudioTab(val label: String) {
   MANUAL("Manual"),
@@ -87,6 +108,8 @@ enum class LrcStudioTab(val label: String) {
 fun LrcLyricsPlaybackView(
   lrcDoc: LrcDocument,
   activeLineIndex: Int,
+  positionMs: Long = 0L,
+  durationMs: Long = 0L,
   lrcSourceLabel: String?,
   nearbyLrcFiles: List<FileItem>,
   accentColor: Color,
@@ -98,11 +121,34 @@ fun LrcLyricsPlaybackView(
   modifier: Modifier = Modifier,
 ) {
   val listState = rememberLazyListState()
+  val scope = rememberCoroutineScope()
+  var followAutoScroll by remember(lrcDoc.lines.size) { mutableStateOf(true) }
 
-  LaunchedEffect(activeLineIndex) {
-    if (activeLineIndex >= 0 && activeLineIndex < lrcDoc.lines.size) {
-      val target = (activeLineIndex - 2).coerceAtLeast(0)
-      listState.animateScrollToItem(target)
+  val activeLineProgress = remember(lrcDoc, activeLineIndex, positionMs, durationMs) {
+    LrcParser.computeLineProgress(lrcDoc.lines, activeLineIndex, positionMs, durationMs, lrcDoc.offsetMs)
+  }
+
+  // Detect manual drag only (never programmatic animateScrollToItem) so we don't fight user scrolling
+  val userScrollDetector = remember {
+    object : NestedScrollConnection {
+      override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+        if (source == NestedScrollSource.UserInput && abs(available.y) > 2f) {
+          followAutoScroll = false
+        }
+        return Offset.Zero
+      }
+    }
+  }
+
+  LaunchedEffect(activeLineIndex, followAutoScroll, lrcDoc.lines.size) {
+    if (followAutoScroll && activeLineIndex in lrcDoc.lines.indices) {
+      val viewportHeight = listState.layoutInfo.viewportSize.height.takeIf { it > 0 }
+        ?: snapshotFlow { listState.layoutInfo.viewportSize.height }.first { it > 0 }
+      val centerOffset = -(viewportHeight * 0.34f).toInt()
+      listState.animateScrollToItem(
+        index = activeLineIndex,
+        scrollOffset = centerOffset,
+      )
     }
   }
 
@@ -288,56 +334,173 @@ fun LrcLyricsPlaybackView(
         }
       }
 
-      LazyColumn(
-        state = listState,
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = 20.dp, bottom = 36.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .nestedScroll(userScrollDetector),
       ) {
-        itemsIndexed(
-          items = lrcDoc.lines,
-          key = { idx, line -> "${idx}_${line.id}" },
-        ) { idx, line ->
-          val isActive = idx == activeLineIndex
-          if (line.text.isBlank()) {
-            Spacer(modifier = Modifier.height(10.dp))
-          } else {
-            val effectiveTargetMs = line.timestampMs?.let { ts ->
-              (ts - lrcDoc.offsetMs).coerceAtLeast(0L)
-            }
-            Surface(
-              color = if (isActive) accentColor.copy(alpha = 0.16f) else Color.Transparent,
-              shape = RoundedCornerShape(16.dp),
-              modifier = Modifier
-                .fillMaxWidth()
-                .defaultMinSize(minHeight = 48.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .clickable(enabled = effectiveTargetMs != null) {
-                  effectiveTargetMs?.let(onSeekToMs)
-                },
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+        LazyColumn(
+          state = listState,
+          modifier = Modifier.fillMaxSize(),
+          contentPadding = PaddingValues(top = 24.dp, bottom = 180.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          itemsIndexed(
+            items = lrcDoc.lines,
+            key = { idx, line -> "${idx}_${line.id}" },
+          ) { idx, line ->
+            val isActive = idx == activeLineIndex
+            val isPast = activeLineIndex >= 0 && idx < activeLineIndex
+            if (line.text.isBlank()) {
+              Spacer(modifier = Modifier.height(10.dp))
+            } else {
+              val effectiveTargetMs = line.timestampMs?.let { ts ->
+                (ts - lrcDoc.offsetMs).coerceAtLeast(0L)
+              }
+              val animatedLineProgress by animateFloatAsState(
+                targetValue = if (isActive) activeLineProgress else 0f,
+                animationSpec = tween(durationMillis = 90),
+                label = "lyricZoneProgress",
+              )
+              val activeScale by animateFloatAsState(
+                targetValue = if (isActive) 1.02f else 1.0f,
+                label = "lyricLineScale",
+              )
+
+              Surface(
+                color = if (isActive) accentColor.copy(alpha = 0.09f) else Color.Transparent,
+                border = if (isActive) BorderStroke(1.dp, accentColor.copy(alpha = 0.28f)) else null,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .defaultMinSize(minHeight = 48.dp)
+                  .graphicsLayer {
+                    scaleX = activeScale
+                    scaleY = activeScale
+                  }
+                  .clip(RoundedCornerShape(16.dp))
+                  .clickable(enabled = effectiveTargetMs != null) {
+                    followAutoScroll = true
+                    effectiveTargetMs?.let(onSeekToMs)
+                  },
               ) {
-                if (line.timestampMs != null) {
-                  Text(
-                    text = LrcParser.formatTimestampShort(line.timestampMs),
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = if (isActive) accentColor else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                  )
+                Box(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .drawWithContent {
+                      if (isActive && animatedLineProgress > 0f) {
+                        val fillWidth = (size.width * animatedLineProgress.coerceIn(0f, 1f))
+                        drawRect(
+                          brush = Brush.horizontalGradient(
+                            colors = listOf(
+                              accentColor.copy(alpha = 0.20f),
+                              accentColor.copy(alpha = 0.30f),
+                            ),
+                            startX = 0f,
+                            endX = fillWidth.coerceAtLeast(1f),
+                          ),
+                          size = Size(fillWidth, size.height),
+                        )
+                        // Subtle bottom progress beam tracking the active zone
+                        drawRect(
+                          color = accentColor.copy(alpha = 0.75f),
+                          topLeft = Offset(0f, size.height - 3.dp.toPx()),
+                          size = Size(fillWidth, 3.dp.toPx()),
+                        )
+                      }
+                      drawContent()
+                    },
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  ) {
+                    if (line.timestampMs != null) {
+                      Text(
+                        text = LrcParser.formatTimestampShort(line.timestampMs),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = when {
+                          isActive -> accentColor
+                          isPast -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                          else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                        },
+                      )
+                    }
+                    if (isActive) {
+                      val splitIdx = (line.text.length * animatedLineProgress)
+                        .roundToInt()
+                        .coerceIn(0, line.text.length)
+                      val sungTextColor = MaterialTheme.colorScheme.onSurface
+                      val sungZoneBg = accentColor.copy(alpha = 0.24f)
+                      val unsungColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+                      val highlightedText = buildAnnotatedString {
+                        if (splitIdx > 0) {
+                          withStyle(
+                            SpanStyle(
+                              color = sungTextColor,
+                              background = sungZoneBg,
+                              fontWeight = FontWeight.ExtraBold,
+                            ),
+                          ) {
+                            append(line.text.substring(0, splitIdx))
+                          }
+                        }
+                        if (splitIdx < line.text.length) {
+                          withStyle(
+                            SpanStyle(
+                              color = unsungColor,
+                              fontWeight = FontWeight.Medium,
+                            ),
+                          ) {
+                            append(line.text.substring(splitIdx))
+                          }
+                        }
+                      }
+                      Text(
+                        text = highlightedText,
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f),
+                      )
+                    } else {
+                      Text(
+                        text = line.text,
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Normal,
+                        color = if (isPast) {
+                          MaterialTheme.colorScheme.onSurface.copy(alpha = 0.48f)
+                        } else {
+                          MaterialTheme.colorScheme.onSurface.copy(alpha = 0.80f)
+                        },
+                        modifier = Modifier.weight(1f),
+                      )
+                    }
+                  }
                 }
-                Text(
-                  text = line.text,
-                  style = if (isActive) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyLarge,
-                  fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
-                  color = if (isActive) accentColor else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f),
-                  modifier = Modifier.weight(1f),
-                )
               }
             }
+          }
+        }
+
+        if (!followAutoScroll && activeLineIndex in lrcDoc.lines.indices) {
+          FilledTonalButton(
+            onClick = {
+              followAutoScroll = true
+              scope.launch {
+                val viewportHeight = listState.layoutInfo.viewportSize.height
+                val centerOffset = if (viewportHeight > 0) -(viewportHeight * 0.34f).toInt() else -180
+                listState.animateScrollToItem(activeLineIndex, centerOffset)
+              }
+            },
+            modifier = Modifier
+              .align(Alignment.BottomCenter)
+              .padding(bottom = 12.dp)
+              .testTag("lrc_refollow_button"),
+          ) {
+            Icon(Icons.Rounded.MyLocation, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Seguir letra actual")
           }
         }
       }

@@ -96,7 +96,11 @@ class AudioPlaybackController(
         it.copy(
           durationMs = dur,
           positionMs = ctrl.currentPosition.coerceAtLeast(0L),
+          isPlaying = ctrl.isPlaying,
         )
+      }
+      if (ctrl.isPlaying) {
+        startProgressPolling()
       }
       if (playbackState == Player.STATE_READY && dur > 0L) {
         val current = _uiState.value.currentItem
@@ -184,6 +188,9 @@ class AudioPlaybackController(
                 mediaController = controller
                 controller.addListener(playerListener)
                 applySavedPrefsToController(controller)
+                if (controller.isPlaying) {
+                  startProgressPolling()
+                }
                 deferred.complete(controller)
               }
               .onFailure {

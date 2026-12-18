@@ -577,6 +577,64 @@ class FileManagerRobolectricTest {
     composeTestRule.onNodeWithText("Buscar carátulas automáticamente").performScrollTo().assertIsDisplayed()
     composeTestRule.onNodeWithText("Buscar letras (.lrc) automáticamente").performScrollTo().assertIsDisplayed()
   }
+
+  @Test
+  fun `lrc progressive zone highlight computes standard and word timed progress`() {
+    // 1. Standard LRC line progression
+    val standardDoc = com.example.data.LrcParser.parse(
+      """
+        [offset:500]
+        [00:10.00]Primera frase cantada
+        [00:14.00]Segunda frase
+        [00:44.00]Tras solo instrumental largo
+      """.trimIndent()
+    )
+    // Effective position = 11_500 + 500 = 12_000 -> halfway between 10_000 and 14_000
+    val midProgress = com.example.data.LrcParser.computeLineProgress(
+      lines = standardDoc.lines,
+      activeIndex = 0,
+      positionMs = 11_500L,
+      durationMs = 60_000L,
+      offsetMs = standardDoc.offsetMs,
+    )
+    assertEquals(0.5f, midProgress, 0.02f)
+
+    // Monotonic progress increase across standard line
+    val pEarly = com.example.data.LrcParser.computeLineProgress(standardDoc.lines, 0, 10_000L, 60_000L, standardDoc.offsetMs)
+    val pLate = com.example.data.LrcParser.computeLineProgress(standardDoc.lines, 0, 13_000L, 60_000L, standardDoc.offsetMs)
+    assertTrue(pLate > pEarly)
+
+    // Long instrumental gap (> 11s between 14_000 and 44_000) caps line end so highlight finishes around line duration rather than stalling
+    val gapProgress = com.example.data.LrcParser.computeLineProgress(
+      lines = standardDoc.lines,
+      activeIndex = 1,
+      positionMs = 20_000L,
+      durationMs = 60_000L,
+      offsetMs = 0,
+    )
+    assertEquals(1.0f, gapProgress, 0.01f)
+
+    // 2. Enhanced LRC (<mm:ss.xx>) word-span parsing & word progression
+    val enhancedDoc = com.example.data.LrcParser.parse(
+      "[00:05.00]Hola <00:06.00>mundo <00:07.00>libre"
+    )
+    assertEquals(1, enhancedDoc.lines.size)
+    assertEquals("Hola mundo libre", enhancedDoc.lines[0].text)
+    assertEquals(3, enhancedDoc.lines[0].words.size)
+    assertEquals("Hola ", enhancedDoc.lines[0].words[0].text)
+    assertEquals(5_000L, enhancedDoc.lines[0].words[0].startMs)
+    assertEquals("mundo ", enhancedDoc.lines[0].words[1].text)
+    assertEquals(6_000L, enhancedDoc.lines[0].words[1].startMs)
+    assertEquals("libre", enhancedDoc.lines[0].words[2].text)
+    assertEquals(7_000L, enhancedDoc.lines[0].words[2].startMs)
+
+    val wp1 = com.example.data.LrcParser.computeLineProgress(enhancedDoc.lines, 0, 5_500L, 20_000L, 0)
+    val wp2 = com.example.data.LrcParser.computeLineProgress(enhancedDoc.lines, 0, 6_500L, 20_000L, 0)
+    val wp3 = com.example.data.LrcParser.computeLineProgress(enhancedDoc.lines, 0, 7_500L, 20_000L, 0)
+    assertTrue(wp1 in 0.05f..0.40f)
+    assertTrue(wp2 > wp1 && wp2 in 0.35f..0.75f)
+    assertTrue(wp3 > wp2)
+  }
 }
 
 private class FakeShizukuOperations(

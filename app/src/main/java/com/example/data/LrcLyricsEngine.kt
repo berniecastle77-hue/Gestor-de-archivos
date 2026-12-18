@@ -6,10 +6,16 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
+data class LrcWordSpan(
+  val text: String,
+  val startMs: Long,
+)
+
 data class LrcLine(
   val id: Long = nextLrcLineId(),
   val timestampMs: Long? = null,
   val text: String,
+  val words: List<LrcWordSpan> = emptyList(),
 )
 
 data class LrcDocument(
@@ -94,12 +100,14 @@ object LrcParser {
 
       val timeMatches = timeTagRegex.findAll(trimmed).toList()
       if (timeMatches.isNotEmpty()) {
+        val rawBody = timeTagRegex.replace(trimmed, "").trim()
         val cleanText = wordTimeTagRegex
-          .replace(timeTagRegex.replace(trimmed, ""), "")
+          .replace(rawBody, "")
           .trim()
         for (match in timeMatches) {
           val tsMs = parseTimestampMatch(match)
-          parsedLines.add(LrcLine(timestampMs = tsMs, text = cleanText))
+          val wordSpans = parseWordSpans(rawBody, tsMs)
+          parsedLines.add(LrcLine(timestampMs = tsMs, text = cleanText, words = wordSpans))
         }
         continue
       }
@@ -146,10 +154,42 @@ object LrcParser {
     )
   }
 
-  private fun parseTimestampMatch(match: MatchResult): Long {
-    val min = match.groupValues[1].toLongOrNull() ?: 0L
-    val sec = match.groupValues[2].toLongOrNull() ?: 0L
-    val fracRaw = match.groupValues[3]
+  private val wordTagCaptureRegex = Regex("""<(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?>""")
+
+  private fun parseWordSpans(rawBody: String, lineTimestampMs: Long): List<LrcWordSpan> {
+    val matches = wordTagCaptureRegex.findAll(rawBody).toList()
+    if (matches.isEmpty()) return emptyList()
+    val spans = mutableListOf<LrcWordSpan>()
+    val firstTagStart = matches[0].range.first
+    if (firstTagStart > 0) {
+      val leading = rawBody.substring(0, firstTagStart)
+      if (leading.isNotEmpty()) {
+        spans.add(LrcWordSpan(text = leading, startMs = lineTimestampMs))
+      }
+    }
+    for (i in matches.indices) {
+      val current = matches[i]
+      val startIdx = current.range.last + 1
+      val endIdx = if (i + 1 < matches.size) matches[i + 1].range.first else rawBody.length
+      val segment = rawBody.substring(startIdx, endIdx)
+      if (segment.isNotEmpty()) {
+        val ts = parseTimestampValues(
+          current.groupValues[1],
+          current.groupValues[2],
+          current.groupValues[3],
+        )
+        spans.add(LrcWordSpan(text = segment, startMs = ts))
+      }
+    }
+    return spans
+  }
+
+  private fun parseTimestampMatch(match: MatchResult): Long =
+    parseTimestampValues(match.groupValues[1], match.groupValues[2], match.groupValues[3])
+
+  private fun parseTimestampValues(minRaw: String, secRaw: String, fracRaw: String): Long {
+    val min = minRaw.toLongOrNull() ?: 0L
+    val sec = secRaw.toLongOrNull() ?: 0L
     val millis = when (fracRaw.length) {
       0 -> 0L
       1 -> (fracRaw.toLongOrNull() ?: 0L) * 100L
@@ -218,6 +258,58 @@ object LrcParser {
       }
     }
     return bestIdx
+  }
+
+  fun computeLineProgress(
+    lines: List<LrcLine>,
+    activeIndex: Int,
+    positionMs: Long,
+    durationMs: Long,
+    offsetMs: Int = 0,
+  ): Float {
+    if (activeIndex !in lines.indices) return 0f
+    val line = lines[activeIndex]
+    val startMs = line.timestampMs ?: return 0f
+    val effectiveMs = (positionMs + offsetMs).coerceAtLeast(0L)
+    if (effectiveMs <= startMs) return 0f
+
+    val nextSyncedTs = ((activeIndex + 1) until lines.size)
+      .firstOrNull { lines[it].timestampMs != null && lines[it].text.isNotBlank() }
+      ?.let { lines[it].timestampMs }
+
+    val fallbackEnd = (startMs + (line.text.length * 110L).coerceIn(2800L, 8500L))
+      .let { est -> if (durationMs > startMs) min(durationMs, est) else est }
+
+    val lineEndMs = when {
+      nextSyncedTs != null && nextSyncedTs > startMs -> {
+        val gap = nextSyncedTs - startMs
+        if (gap > 11_000L) min(nextSyncedTs, fallbackEnd) else nextSyncedTs
+      }
+      else -> fallbackEnd
+    }.coerceAtLeast(startMs + 250L)
+
+    if (line.words.size >= 2 && line.words.all { it.startMs >= startMs }) {
+      val words = line.words
+      val totalChars = words.sumOf { it.text.length }.coerceAtLeast(1)
+      var charAcc = 0
+      for (i in words.indices) {
+        val wStart = words[i].startMs
+        val wEnd = if (i + 1 < words.size) words[i + 1].startMs else lineEndMs
+        val wLen = words[i].text.length
+        if (effectiveMs < wStart) {
+          return (charAcc.toFloat() / totalChars).coerceIn(0f, 1f)
+        }
+        if (effectiveMs <= wEnd || i == words.lastIndex) {
+          val wSpan = (wEnd - wStart).coerceAtLeast(120L)
+          val wFrac = ((effectiveMs - wStart).toFloat() / wSpan.toFloat()).coerceIn(0f, 1f)
+          return ((charAcc + wLen * wFrac) / totalChars).coerceIn(0f, 1f)
+        }
+        charAcc += wLen
+      }
+    }
+
+    val span = (lineEndMs - startMs).coerceAtLeast(200L)
+    return ((effectiveMs - startMs).toFloat() / span.toFloat()).coerceIn(0f, 1f)
   }
 }
 
